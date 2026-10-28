@@ -589,8 +589,12 @@ keeps every entry at/under the compile root. Each becomes one library, named aft
 its path relative to the compile root (the root itself → `<App>.pl`;
 `app2mods/sub` → `app2mods-sub.pl`, separators become `-`). Each library is built
 by running `prolib` **from its own directory**, adding members **relative to that
-directory**, so the r-code resolves on the server PROPATH. An `.r` is owned by the
-**nearest (deepest)** PROPATH entry, so nested entries don't duplicate; a PROPATH
+directory**, so the r-code resolves on the server PROPATH. Each library is
+**self-contained** — it holds every `.r` under its own directory, including
+subtrees that are themselves separate PROPATH entries. This overlap is intentional:
+a nested `.r` appears both in the nested entry's `.pl` (bare) and in the ancestor's
+`.pl` (with the subpath), so a relative `RUN` resolves from any PROPATH position
+(e.g. `RUN trig/x.p` from the parent, or `RUN x.p` from the `trig` entry). A PROPATH
 directory with no r-code is skipped. The site INI lists the `.pl` files on PROPATH
 in search order (you maintain the INI). `source/` and `rcode/` still ship as
 documentation, but the generated `deploy.ps1` backs up + replaces **only** those

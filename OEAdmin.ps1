@@ -3574,7 +3574,7 @@ function Do-Package {
             Write-Message "    pl      -ShipPL (implies -Full): one r-code procedure library per PROPATH entry; deploy replaces the .pl file(s) PLUS any sibling .wrx (loose, in their original dirs)." -Fore DarkGray
             $ppPreview = Get-PackagePropathDirs -IniPath $L.Ini -SrcRoot $srcRoot -App $Item.App
             foreach ($pp in @($ppPreview)) { Write-Message ("              {0}   <- {1}" -f $pp.PlName, $(if ($pp.Rel -eq "") { "<root>" } else { $pp.Rel })) -Fore DarkGray }
-            Write-Message "              (a PROPATH dir with no r-code is skipped; .r owned by its NEAREST PROPATH entry; a .wrx ships only if its .r ships)" -Fore DarkGray
+            Write-Message "              (each .pl holds its whole subtree, so nested entries overlap - a relative RUN resolves from any PROPATH position; a .wrx ships only if its .r ships)" -Fore DarkGray
         }
         Write-Message ("  [DRYRUN] would write: {0}" -f $zipPath) -Fore DarkGray
         Remove-Item -Path $staging -Recurse -Force -ErrorAction SilentlyContinue
@@ -3650,11 +3650,14 @@ function Do-Package {
     # Build ONE .pl per PROPATH entry under the compile root so production can
     # override code via PROPATH: r-code inside a .pl resolves relative to WHERE the
     # .pl sits on PROPATH, so each PROPATH directory needs its own library whose
-    # members are stored relative to THAT directory.  A member is owned by the
-    # NEAREST (deepest) PROPATH entry that contains it - so a parent library excludes
-    # the subtrees owned by deeper PROPATH entries.  The compile-root entry, if
-    # present on PROPATH, becomes <App>.pl.  A PROPATH dir with no owned r-code is
-    # skipped.  r-code lives beside source under $srcRoot (COMPILE..SAVE).
+    # members are stored relative to THAT directory.  Each library is SELF-CONTAINED:
+    # it holds EVERY .r under its own directory (relative to it), INCLUDING subtrees
+    # that are themselves separate PROPATH entries.  Overlap across nested entries is
+    # intentional - a nested .r appears both in the nested entry's .pl (bare) and in
+    # the ancestor's .pl (with the subpath), so a relative RUN resolves no matter
+    # which PROPATH position the caller runs from (e.g. RUN trig/auditw.p from the
+    # parent entry, or RUN auditw.p from the trig entry).  The compile-root entry, if
+    # on PROPATH, becomes <App>.pl.  A PROPATH dir with no .r is skipped.
     $plInfoList = @()
     if ($ShipPL -eq $true) {
         $prolib = Get-OEToolPath $Item.DLC "prolib"        # <DLC>/bin/prolib[.bat] (platform-aware)
@@ -3663,36 +3666,38 @@ function Do-Package {
             Write-Message ("    (staging kept for review: {0})" -f $staging) -Fore DarkGray
             $script:OnError = $true; return
         }
-        # PROPATH entries at/under the compile root, DEEPEST-FIRST (from the SAME INI
-        # the compile used, so the library layout matches what was compiled against).
+        # PROPATH entries at/under the compile root (from the SAME INI the compile
+        # used, so the library layout matches what was compiled against).
         $ppDirs = Get-PackagePropathDirs -IniPath $L.Ini -SrcRoot $srcRoot -App $Item.App
         if ($null -eq $ppDirs -or @($ppDirs).Count -eq 0) {
             Write-Message "  Package: -ShipPL found no PROPATH entries at/under the compile root; nothing to build - aborting (fail closed)." -Fore Red
             Write-Message ("    (staging kept for review: {0})" -f $staging) -Fore DarkGray
             $script:OnError = $true; return
         }
-        # Assign every .r to its owning (deepest) PROPATH entry, so each .r lands in
-        # exactly one library.  Walk DEEPEST-FIRST; a deeper entry claims its subtree
-        # before a shallower ancestor sees it.  A procedure library can only serve
-        # r-code (and images), NOT .wrx - so .wrx are NOT put in the .pl.  Instead,
-        # for each shipped .r we collect its sibling .wrx (same dir + basename, from a
-        # .w UI program) into $wrxShip to be deployed as LOOSE files to their original
-        # app-root-relative directories.  Rule: a .wrx ships only when its .r ships.
+        # For each shipped .r we also collect its sibling .wrx (same dir + basename,
+        # from a .w UI program) to be deployed as LOOSE files (a .pl cannot serve
+        # .wrx) to their original app-root-relative dirs.  The same .r can now appear
+        # in several libraries, so dedup the .wrx list - a loose .wrx deploys once.
         $srcN = $srcRoot.TrimEnd('\')
-        $claimed = @{}   # full lowercase .r path -> $true once owned
         $wrxShip = New-Object System.Collections.Generic.List[string]   # app-root-relative .wrx paths
+        $wrxSeen = @{}
         foreach ($pp in @($ppDirs)) {
             $ppDirN = $pp.Dir.TrimEnd('\')
             $owned = New-Object System.Collections.Generic.List[string]   # .r paths relative to $ppDirN
             foreach ($ri in (Get-ChildItem -Path $ppDirN -Recurse -File -Filter *.r -ErrorAction SilentlyContinue)) {
                 $full = $ri.FullName
-                $fl = $full.ToLower()
-                if ($claimed.ContainsKey($fl)) { continue }        # already owned by a deeper entry
-                $claimed[$fl] = $true
-                $owned.Add($full.Substring($ppDirN.Length).TrimStart('\'))   # relative to THIS .pl's dir
+                # Option A: every .pl is self-contained - include the whole subtree,
+                # relative to THIS entry's dir (no dedup; overlap across nested
+                # entries is intended so relative RUNs resolve from any position).
+                $owned.Add($full.Substring($ppDirN.Length).TrimStart('\'))
+                # Sibling .wrx ships loose once (dedup by app-root-relative path).
                 $wrxFull = [System.IO.Path]::ChangeExtension($full, '.wrx')
                 if (Test-Path -Path $wrxFull -PathType Leaf) {
-                    $wrxShip.Add($wrxFull.Substring($srcN.Length).TrimStart('\'))   # app-root-relative
+                    $wrel = $wrxFull.Substring($srcN.Length).TrimStart('\')
+                    if (-not $wrxSeen.ContainsKey($wrel.ToLower())) {
+                        $wrxSeen[$wrel.ToLower()] = $true
+                        $wrxShip.Add($wrel)
+                    }
                 }
             }
             if ($owned.Count -eq 0) { continue }                   # skip empties (no .r)
