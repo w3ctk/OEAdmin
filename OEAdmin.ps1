@@ -1,6 +1,6 @@
 <#PSScriptInfo
 
-.VERSION 1.7.0
+.VERSION 1.7.1
 
 .AUTHOR
 
@@ -141,6 +141,17 @@ You may obtain a copy of the License at
         should include the DB PF.  Local only (refused under -Remote).  NameServer /
         MSSQL / Oracle brokers are unchanged.  -Start/-Stop/-Restart/-Status/-Restore
         use it automatically.
+
+1.7.1 - Fix: -Start in proserve mode could hang.  On Windows proserve stays in the
+        foreground as the broker and never exits, so waiting for it blocked OEAdmin
+        even though the database was up.  The -start now launches proserve detached
+        (Start-Process, no wait; hidden window on Windows), captures its
+        stdout/stderr to <script dir>/proserve/<db>/proserve.out and .err, then
+        polls "proutil <db> -C busy" every 5 s for up to 120 s (Busy = up).  If the
+        database does not come up in that time, or proserve exits non-zero, it is
+        reported as an error (OnError) with the captured launch output.  On Linux
+        proserve backgrounds itself and the same check applies.  -query/-stop and
+        -DryRun are unchanged.
 
 #>
 
@@ -1640,6 +1651,75 @@ function Get-ServerPf {
     return (Join-PathX $root "userPfs" $Item.Server ($Item.Name + "Srv.pf"))
 }
 
+# proserve -start: launch the broker WITHOUT waiting for it, then verify it came
+# up.  On Windows proserve.bat keeps running in the foreground AS the broker and
+# never exits, so running it inline (call operator | Out-String) hangs forever.
+# Instead it is started detached (Start-Process, no -Wait, hidden window on
+# Windows) with stdout/stderr captured under <script dir>/proserve/<db>/ so startup
+# errors are not lost.  (On Linux proserve backgrounds itself and the launcher
+# exits 0.)  Then "proutil <db> -C busy" is polled (Busy = up) every $PollSec
+# seconds for up to $WaitSec seconds.  Not up in time (or proserve exited non-zero)
+# = ExitCode -1 with the captured launch output, so Do-Start sets OnError.
+# Called only from Invoke-ProCommand (local, not -DryRun, server PF validated).
+function Start-ProServer {
+    param($Item, $Exe, $ToolArgs, $Display)
+    $WaitSec = 120    # long enough for a big -B / -L broker start (shared memory) on a loaded box
+    $PollSec = 5
+    $dir = Join-PathX (Join-PathX $PSScriptRoot "proserve") $Item.Name
+    $null = New-Item -ItemType Directory -Path $dir -Force -ErrorAction SilentlyContinue
+    $outFile = Join-PathX $dir "proserve.out"
+    $errFile = Join-PathX $dir "proserve.err"
+    # Start-Process joins ArgumentList with spaces and does not quote, so quote any
+    # argument (e.g. a PF path) that contains whitespace.
+    $qargs = @($ToolArgs | ForEach-Object { if ("$_" -match '\s') { '"' + $_ + '"' } else { "$_" } })
+    $readLaunch = {
+        $t = ""
+        foreach ($f in $outFile, $errFile) {
+            if (Test-Path -LiteralPath $f -PathType Leaf) {
+                $c = Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue
+                if (-not [string]::IsNullOrWhiteSpace($c)) { $t += "[{0}]`n{1}`n" -f (Split-Path $f -Leaf), $c.Trim() }
+            }
+        }
+        return $t.Trim()
+    }
+    Write-Message ("  launching detached; out: {0}   err: {1}" -f $outFile, $errFile) -Fore DarkGray
+    $p = $null
+    $prevDLC = $env:DLC
+    $env:DLC = $Item.DLC
+    try {
+        $spArgs = @{ FilePath=$Exe; ArgumentList=$qargs; PassThru=$true;
+                     RedirectStandardOutput=$outFile; RedirectStandardError=$errFile }
+        if ($IsWindowsHost) { $spArgs['WindowStyle'] = 'Hidden' }
+        $p = Start-Process @spArgs
+    } catch {
+        return [PSCustomObject]@{ ExitCode=-1; Output="Could not launch proserve: $($_.Exception.Message)"; Command=$Display; Busy=$null }
+    } finally {
+        $env:DLC = $prevDLC
+    }
+    $deadline = (Get-Date).AddSeconds($WaitSec)
+    $up = $false
+    $died = $false
+    while ($true) {
+        Start-Sleep -Seconds $PollSec
+        $q = Invoke-ProCommand -Item $Item -ActionFlag "-query"
+        if ($q.Busy -eq $true) { $up = $true; break }
+        # The broker normally never exits (Windows); if the launcher ended non-zero it failed.
+        if ($p.HasExited -and $p.ExitCode -ne 0) { $died = $true; break }
+        if ((Get-Date) -ge $deadline) { break }
+    }
+    $launch = & $readLaunch
+    if ($up) {
+        $msg = "database is busy (up) - proserve started"
+        if ($launch) { $msg += "`n" + $launch }
+        return [PSCustomObject]@{ ExitCode=0; Output=$msg; Command=$Display; Busy=$true }
+    }
+    $why = if ($died) { "proserve exited with code $($p.ExitCode) before the database came up" }
+           else { "database $($Item.Name) did not come up within $WaitSec s (proutil -C busy never reported busy)" }
+    $msg = $why + ".  Launch output files: $outFile / $errFile"
+    if ($launch) { $msg += "`n" + $launch } else { $msg += "`n(no launch output captured)" }
+    return [PSCustomObject]@{ ExitCode=-1; Output=$msg; Command=$Display; Busy=$null }
+}
+
 # proserve-mode equivalent of Invoke-OECommand for DATABASES: same -query / -start
 # / -stop contract and the same result object (ExitCode/Output/Command) plus a
 # Busy flag ($true / $false / $null = unknown) that Test-InstanceRunning reads.
@@ -1683,6 +1763,11 @@ function Invoke-ProCommand {
     if ($DryRun -eq $true) {
         Write-Message "  [DRYRUN] DLC=$($Item.DLC)  $tool $($toolArgs -join ' ')" -Fore DarkGray
         return [PSCustomObject]@{ ExitCode=0; Output="[dry-run]"; Command=$display; Busy=$null }
+    }
+    # -start: proserve stays up as the broker process (Windows), so launch it detached
+    # and verify via proutil -C busy instead of waiting for it to exit (see Start-ProServer).
+    if ($ActionFlag -eq "-start") {
+        return (Start-ProServer -Item $Item -Exe $exe -ToolArgs $toolArgs -Display $display)
     }
     $prevDLC = $env:DLC
     $env:DLC = $Item.DLC
