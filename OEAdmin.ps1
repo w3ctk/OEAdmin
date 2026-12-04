@@ -1,6 +1,6 @@
 <#PSScriptInfo
 
-.VERSION 1.6.0
+.VERSION 1.7.0
 
 .AUTHOR
 
@@ -127,6 +127,20 @@ You may obtain a copy of the License at
         rcode/ still ride along as documentation.  The manifest records each .pl
         (name, PROPATH dir, size, sha256, file count).  Opt-in; absent = the loose
         source+rcode deploy.  Wired into -Menu / help / docs.
+
+1.7.0 - Database manager choice: dbman OR the classic proserve utilities.  For
+        installs whose AdminServer/AdminService is not available or not working
+        (typically older OpenEdge), a database can be driven without it.  New
+        optional per-install DbManager ("dbman" default, "proserve") on the
+        $Installs rows and a -DbManager dbman|proserve command-line override.  In
+        proserve mode a database is queried with "proutil <db> -C busy" (exit 0 =
+        not busy), started with "proserve -pf <Srv.pf>" and stopped with
+        "proshut <db> -by" (-by forces users off).  <db> comes from
+        conmgr.properties.  The server PF is <SetupDir>/userPfs/<server>/
+        <DatabaseName>Srv.pf (override with -ServerPf for a single database) and
+        should include the DB PF.  Local only (refused under -Remote).  NameServer /
+        MSSQL / Oracle brokers are unchanged.  -Start/-Stop/-Restart/-Status/-Restore
+        use it automatically.
 
 #>
 
@@ -286,6 +300,10 @@ Usage examples (all switches shown; App/Site/Env names are placeholders):
 
     # Status of everything on the current server (default action)
     ./OEAdmin.ps1
+
+    # Drive databases with proutil / proserve / proshut instead of dbman for one
+    # run (or set DbManager="proserve" on an $Installs row to make it the default)
+    ./OEAdmin.ps1 -Server dbserver1 -Env Dev -Restart -DbManager proserve -DryRun
 
     # Restart only site-S1 Production databases on dbserver1
     ./OEAdmin.ps1 -Server dbserver1 -Site S1 -Env Prod -Restart
@@ -888,6 +906,30 @@ param (
     # (e.g. -AddPfs "extra.pf,more.pf").  Same filename-or-path rule as -Pf.
     [string[]]$AddPfs=@(),
 
+    ##### ---- DATABASE MANAGER (dbman vs proserve) ----------------------------
+    # How databases are queried / started / stopped.  Each $Installs row may set a
+    # default DbManager (omitted = "dbman"); -DbManager overrides it for this run:
+    #   dbman     AdminServer path: dbman -query / -start / -stop (the original).
+    #   proserve  Classic utilities, no AdminServer needed (e.g. an old OpenEdge
+    #             whose AdminService is not installed or not working):
+    #               query  proutil <db> -C busy        (exit 0 = not busy)
+    #               start  proserve -pf <ServerPf>
+    #               stop   proshut <db> -by            (-by = force users off)
+    #             <db> is the databasename path from conmgr.properties.  The server
+    #             PF is expected to pull in the database PF (-pf <...>DB.pf), so only
+    #             the server PF is passed.  LOCAL only (refused under -Remote).
+    # Blank = use each install's default.  NameServer / MSSQL / Oracle brokers keep
+    # using nsman / mssman / oraman regardless of this setting.
+    [ValidateSet("","dbman","proserve")][string]$DbManager="",
+
+    # Server PF used by proserve mode.  Blank = derived per database as
+    # <SetupDir>/userPfs/<server>/<DatabaseName>Srv.pf (same folder as the client
+    # PFs).  CHANGE THIS stem rule in Get-ServerPf to match your PF naming.  A bare
+    # filename is resolved in that same folder; a value with a path separator is
+    # used verbatim.  One PF names one database, so an explicit -ServerPf is
+    # accepted only when the selection resolves to a single proserve database.
+    $ServerPf="",
+
     ##### ---- MISC ------------------------------------------------------------
 
     # Email on error notifications.
@@ -1015,6 +1057,8 @@ param (
     #
     # The databases/NameServers/brokers themselves are NOT listed here; they are
     # discovered from each install's property files at run time.
+    # Optional per-row DbManager="proserve" makes that install use proutil / proserve
+    # / proshut instead of dbman (default "dbman"); -DbManager overrides it per run.
     $Installs=@(
         # ---- App1: prod on dbserver1, dev on dbserver1-dev (two OE versions) ----
         [PSCustomObject]@{ App="App1"; Tier="Production";  Server="dbserver1";     OEVersion="12.8";  DLC="/usr/dlc";     Port=20931; InstallDir="/opt/app1";      SetupDir="/opt/app1/setup";      InstalledComponents=@("NameServer"); ExtraDatabases=@() }
@@ -1124,6 +1168,10 @@ function Test-PathSafe {
 # properties directory if the caller did not supply one.  PropertiesDir defaults
 # to "<DLC>/properties" but can be set explicitly (e.g. off-box testing).
 foreach ($i in $Installs) {
+    # Default DbManager is "dbman" unless the row sets one (e.g. DbManager="proserve").
+    if (-not $i.PSObject.Properties['DbManager']) {
+        $i | Add-Member -NotePropertyName DbManager -NotePropertyValue "dbman"
+    }
     if (-not $i.PSObject.Properties['PropertiesDir']) {
         $propsLocal = Join-PathX $i.DLC "properties"
         $propsPath  = if ($Remote -eq $true) { Convert-ToRemotePath -Server $i.Server -LocalPath $propsLocal } else { $propsLocal }
@@ -1376,6 +1424,8 @@ function Build-Inventory {
                 InstallDir= $install.InstallDir    # install ROOT (PROPATH root for -Workspace rewrite)
                 SetupDir  = $install.SetupDir      # -Client/-Batch INI/PF root (<InstallDir>/setup) for THIS install
                 Manager   = "dbman"
+                # "dbman" (AdminServer) or "proserve" (proutil/proserve/proshut); -DbManager wins over the install default.
+                DbManager = $(if (-not [string]::IsNullOrWhiteSpace($DbManager)) { $DbManager } elseif ($install.DbManager) { $install.DbManager } else { "dbman" })
                 DLC       = $itemDLC
                 LogFile   = $dbLogFile
             })
@@ -1575,10 +1625,92 @@ function Get-InstanceArgs {
     return $a
 }
 
+# Full path of the proserve-mode SERVER PF for a database item, or $null if it
+# can't be derived.  -ServerPf (bare name -> <SetupDir>/userPfs/<server>/, or a
+# full path) wins; otherwise <SetupDir>/userPfs/<server>/<DatabaseName>Srv.pf.  The
+# server PF is expected to include the matching DB PF (-pf <...>DB.pf).
+# CHANGE THIS stem rule if your PF naming differs.
+function Get-ServerPf {
+    param($Item)
+    if (-not [string]::IsNullOrWhiteSpace($ServerPf)) {
+        return (Resolve-ClientFileArg -Value $ServerPf -Item $Item -SubDir "userPfs")
+    }
+    $root = $Item.SetupDir
+    if ([string]::IsNullOrWhiteSpace($root)) { return $null }
+    return (Join-PathX $root "userPfs" $Item.Server ($Item.Name + "Srv.pf"))
+}
+
+# proserve-mode equivalent of Invoke-OECommand for DATABASES: same -query / -start
+# / -stop contract and the same result object (ExitCode/Output/Command) plus a
+# Busy flag ($true / $false / $null = unknown) that Test-InstanceRunning reads.
+#   -query -> proutil <db> -C busy     exit 0 = not busy; non-zero = busy (in use)
+#   -start -> proserve -pf <Srv.pf>    (Srv.pf pulls in the DB.pf)
+#   -stop  -> proshut  <db> -by        -by = unconditional shutdown, forces users off
+# <db> is the databasename path from conmgr.properties.  Local only: these
+# utilities attach to shared memory on this machine.
+function Invoke-ProCommand {
+    param($Item, $ActionFlag)
+    $fail = { param($msg) [PSCustomObject]@{ ExitCode=-1; Output=$msg; Command="(proserve mode)"; Busy=$null } }
+    if ($Remote -eq $true) {
+        return (& $fail "proserve mode is local only; -Remote is not supported with proserve/proutil/proshut. Run OEAdmin on $($Item.Server).")
+    }
+    if ([string]::IsNullOrWhiteSpace($Item.DbPath)) {
+        return (& $fail "No databasename for $($Item.Name) in conmgr.properties; cannot run proserve utilities.")
+    }
+    switch ($ActionFlag) {
+        "-query" { $tool = "proutil";  $toolArgs = @($Item.DbPath, "-C", "busy") }
+        "-stop"  { $tool = "proshut";  $toolArgs = @($Item.DbPath, "-by") }
+        "-start" {
+            # One server PF serves one database, so an explicit -ServerPf only makes
+            # sense when the selection is a single proserve database.
+            if (-not [string]::IsNullOrWhiteSpace($ServerPf)) {
+                $nPro = @($Targets | Where-Object { $_.Component -eq "Database" -and $_.DbManager -eq "proserve" }).Count
+                if ($nPro -gt 1) {
+                    return (& $fail "-ServerPf names one PF but $nPro databases are selected for proserve; narrow the selection (-App/-Site/-Env) or drop -ServerPf to use the per-database <name>Srv.pf.")
+                }
+            }
+            $pf = Get-ServerPf -Item $Item
+            if ([string]::IsNullOrWhiteSpace($pf)) { return (& $fail "Cannot derive the server PF for $($Item.Name).") }
+            if ($DryRun -ne $true -and -not (Test-Path -LiteralPath $pf -PathType Leaf)) {
+                return (& $fail "Server PF not found: $pf  (expected <name>Srv.pf in userPfs; use -ServerPf to override).")
+            }
+            $tool = "proserve"; $toolArgs = @("-pf", $pf)
+        }
+        default { return (& $fail "Unsupported action '$ActionFlag' in proserve mode.") }
+    }
+    $exe     = Get-OEToolPath $Item.DLC $tool
+    $display = "$exe " + ($toolArgs -join ' ')
+    if ($DryRun -eq $true) {
+        Write-Message "  [DRYRUN] DLC=$($Item.DLC)  $tool $($toolArgs -join ' ')" -Fore DarkGray
+        return [PSCustomObject]@{ ExitCode=0; Output="[dry-run]"; Command=$display; Busy=$null }
+    }
+    $prevDLC = $env:DLC
+    $env:DLC = $Item.DLC
+    try {
+        $out  = & $exe @toolArgs 2>&1 | Out-String
+        $code = $LASTEXITCODE
+    } catch {
+        $out = $_.Exception.Message; $code = -1
+    } finally {
+        $env:DLC = $prevDLC
+    }
+    $busy = $null
+    if ($ActionFlag -eq "-query") {
+        if ($code -eq 0) { $busy = $false }
+        elseif ($out -match '(?i)unable to open|not found|no such file|does not exist|cannot find|is not recognized') { $busy = $null }   # tool/db problem, not "busy"
+        else { $busy = $true }   # non-zero from -C busy = database in use
+    }
+    return [PSCustomObject]@{ ExitCode=$code; Output=$out.Trim(); Command=$display; Busy=$busy }
+}
+
 # Invoke an OpenEdge admin utility (dbman/nsman/mssman) from the correct DLC.
 # In -DryRun mode it prints the command instead of running it.
 function Invoke-OECommand {
     param($Item, $ActionFlag)
+    # Databases in proserve mode bypass the AdminServer entirely.
+    if ($Item.Component -eq "Database" -and $Item.DbManager -eq "proserve") {
+        return Invoke-ProCommand -Item $Item -ActionFlag $ActionFlag
+    }
     $exe  = Get-OEToolPath $Item.DLC $Item.Manager
     $args = Get-InstanceArgs -Item $Item -ActionFlag $ActionFlag
     $display = "$exe " + ($args -join ' ')
@@ -1608,6 +1740,9 @@ function Invoke-OECommand {
 function Test-InstanceRunning {
     param($Item, $QueryResult)
     if ($DryRun -eq $true) { return $null }         # unknown in dry-run
+    # proserve mode: Invoke-ProCommand already decided busy / not busy from the
+    # proutil -C busy exit code ($null = could not tell -> UNKNOWN).
+    if ($Item.Component -eq "Database" -and $Item.DbManager -eq "proserve") { return $QueryResult.Busy }
     $o = $QueryResult.Output
     if ([string]::IsNullOrWhiteSpace($o)) { return $false }
     switch ($Item.Component) {
